@@ -41,16 +41,31 @@ import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const SLICE_UNITS = 110_000_000n; // $110, above the $100 minimum notional
-const MIN_NOTIONAL = 100_000_000n; // $100, from hello.fees (kept as a constant)
-const UP_BPS = 50n;
-const DOWN_BPS = 50n;
-const MAX_SLICES_OUT = 2;
-const PACE_GAP = 11; // batches with no filled trade before a churn leg
-const PACE_UNTIL_SEQ = 235; // stop churning after this batch
-const PACE_TARGET_TRADES = 22; // filled trades (core buy counts as 1)
-const STOP_BPS = 800n; // -8% from peak close: catastrophic stop
-const MAX_SLIPPAGE_BPS = 300; // 1-bar moves are <= ~102 bps on dev
+
+// All strategy parameters in one place (values from test/notes.md dev research).
+const CONFIG = {
+  // Slice size $110 (quote units, 6 decimals): above the $100 minimum notional.
+  sliceUnits: 110_000_000n,
+  // Minimum notional $100, from hello.fees.
+  minNotional: 100_000_000n,
+  // Signal thresholds: sell a slice after +50 bps / buy one back after -50 bps
+  // from the reference close; 15-bar returns mean-revert slightly (corr ~-0.12).
+  upBps: 50n,
+  downBps: 50n,
+  // At most 2 signal slices out at once.
+  maxSlicesOut: 2,
+  // Guardrail churn: one quick pair after 11 batches with no filled trade.
+  paceGap: 11,
+  // Stop churning after batch 235; the bot then just holds.
+  paceUntilSeq: 235,
+  // Churn until 22 filled trades (the core buy counts as 1).
+  paceTargetTrades: 22,
+  // Catastrophic trailing stop: -8% from the peak close, far outside the dev
+  // window's 2.27% max drawdown.
+  stopBps: 800n,
+  // Max slippage 300 bps on every order; largest observed 1-bar move ~102 bps.
+  maxSlippageBps: 300,
+} as const;
 
 type PendingKind = 'core' | 'paceSell' | 'paceBuy' | 'sigSell' | 'sigBuy' | 'stopSell';
 
@@ -70,7 +85,7 @@ const pending = new Map<string, Pending>();
 // Confirmed state (updated only from fills).
 let refClose: bigint | null = null; // reference close for the signal layer
 let peakClose: bigint | null = null; // peak close for the catastrophic stop
-let slicesOut = 0; // $110 slices currently sold (0..MAX_SLICES_OUT)
+let slicesOut = 0; // $110 slices currently sold (0..CONFIG.maxSlicesOut)
 let paceRebuyDue = false; // a filled pace sell awaits its rebuy next batch
 let filledTrades = 0;
 let lastFilledSeq = -1000;
@@ -122,59 +137,59 @@ await runBars({
 
     // 2) Core: buy everything on the first batch (retry if it was rejected).
     if (heldQty === 0n && !coreHeld) {
-      if (state.cash < MIN_NOTIONAL) return [];
+      if (state.cash < CONFIG.minNotional) return [];
       const id = nextId();
       pending.set(id, { kind: 'core', refClose: close });
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
     }
     if (heldQty === 0n) return []; // flat after a stop-sell fill (stopped is set then)
 
     // 3) Catastrophic stop: -8% from the peak close.
-    if ((peakClose - close) * 10_000n / peakClose > STOP_BPS) {
+    if ((peakClose - close) * 10_000n / peakClose > CONFIG.stopBps) {
       const id = nextId();
       pending.set(id, { kind: 'stopSell', refClose: close });
-      return [{ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      return [{ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
     }
 
     // 4) Pending pace rebuy: complete the pair on the very next batch.
     if (paceRebuyDue) {
-      const amt = state.cash < SLICE_UNITS ? state.cash : SLICE_UNITS;
-      if (amt < MIN_NOTIONAL) {
+      const amt = state.cash < CONFIG.sliceUnits ? state.cash : CONFIG.sliceUnits;
+      if (amt < CONFIG.minNotional) {
         paceRebuyDue = false;
         return [];
       }
       const id = nextId();
       pending.set(id, { kind: 'paceBuy', refClose: close });
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
     }
 
     const ref = refClose;
     // 5) Signal: sell a slice after +50 bps from the reference.
-    if (slicesOut < MAX_SLICES_OUT && ((close - ref) * 10_000n) / ref >= UP_BPS) {
-      const q = qtyFor(SLICE_UNITS, close);
+    if (slicesOut < CONFIG.maxSlicesOut && ((close - ref) * 10_000n) / ref >= CONFIG.upBps) {
+      const q = qtyFor(CONFIG.sliceUnits, close);
       if (q > 0n && q < heldQty) {
         const id = nextId();
         pending.set(id, { kind: 'sigSell', refClose: close });
-        return [{ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+        return [{ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
       }
     }
     // 6) Signal: buy a slice back after -50 bps from the reference.
-    if (slicesOut > 0 && ((ref - close) * 10_000n) / ref >= DOWN_BPS) {
-      const amt = state.cash < SLICE_UNITS ? state.cash : SLICE_UNITS;
-      if (amt >= MIN_NOTIONAL) {
+    if (slicesOut > 0 && ((ref - close) * 10_000n) / ref >= CONFIG.downBps) {
+      const amt = state.cash < CONFIG.sliceUnits ? state.cash : CONFIG.sliceUnits;
+      if (amt >= CONFIG.minNotional) {
         const id = nextId();
         pending.set(id, { kind: 'sigBuy', refClose: close });
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
       }
     }
-    // 7) Guardrail churn: one quick pair every PACE_GAP quiet batches.
-    if (batch.seq < PACE_UNTIL_SEQ && filledTrades < PACE_TARGET_TRADES && batch.seq - lastFilledSeq >= PACE_GAP) {
-      if (slicesOut < MAX_SLICES_OUT) {
-        const q = qtyFor(SLICE_UNITS, close);
+    // 7) Guardrail churn: one quick pair every paceGap quiet batches.
+    if (batch.seq < CONFIG.paceUntilSeq && filledTrades < CONFIG.paceTargetTrades && batch.seq - lastFilledSeq >= CONFIG.paceGap) {
+      if (slicesOut < CONFIG.maxSlicesOut) {
+        const q = qtyFor(CONFIG.sliceUnits, close);
         if (q > 0n && q < heldQty) {
           const id = nextId();
           pending.set(id, { kind: 'paceSell', refClose: close });
-          return [{ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+          return [{ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: CONFIG.maxSlippageBps, client_id: id }];
         }
       }
     }
